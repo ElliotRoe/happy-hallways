@@ -5,7 +5,7 @@
   import BrandMark from '#lib/BrandMark.svelte';
   import DestinationIcon from '#lib/DestinationIcon.svelte';
   import Icon from '#lib/Icon.svelte';
-  import { createPeer, keepAlive, studentLinkPrefix } from '#lib/peer.ts';
+  import { createPeer, keepAlive, leaveServerSoon, rejoinServer, studentLinkPrefix } from '#lib/peer.ts';
   import { yourTurnSound } from '#lib/sound.ts';
   import { isUpNext, nextAlert, turnTitle } from '#lib/yourTurn.ts';
   import type { DoorNoticeMessage, LinkAction, OwnView, StudentLinkMessage, StudentMessage, StudentView } from '#lib/types.ts';
@@ -142,6 +142,8 @@
     let retryTimer = 0;
     let giveUpTimer = 0;
     let reconnects = 0;
+    /** Dial as soon as the matchmaking server answers: at first, and when coming back to dial again. */
+    let dialOnOpen = true;
 
     function tryAgainLater() {
       clearTimeout(retryTimer);
@@ -149,7 +151,15 @@
       if (reach === 'unreachable' && wasLive && ++reconnects > 20) wasLive = false;
       if (reach !== 'unreachable') reconnects = 0;
       const seconds = reach === 'unreachable' && wasLive ? reconnectSeconds : retrySeconds[reach];
-      if (seconds) retryTimer = window.setTimeout(dial, seconds * 1000);
+      if (seconds) retryTimer = window.setTimeout(redial, seconds * 1000);
+    }
+
+    /** A phone that left the matchmaking server once linked comes back to it to dial again. */
+    function redial() {
+      if (peer && !peer.destroyed && peer.disconnected) {
+        dialOnOpen = true;
+        rejoinServer(peer);
+      } else dial();
     }
 
     function stopWatching(why: Reach) {
@@ -178,6 +188,8 @@
       attempt.on('open', () => {
         clearTimeout(giveUpTimer);
         keepAlive(attempt);
+        // The phone only ever dials, so once linked it needs nothing more from the matchmaking server.
+        if (peer) leaveServerSoon(peer, () => connection === attempt && attempt.open);
       });
       attempt.on('data', (data) => {
         const message = data as StudentLinkMessage;
@@ -201,7 +213,11 @@
 
     createPeer().then((created) => {
       peer = created;
-      created.on('open', dial);
+      created.on('open', () => {
+        if (!dialOnOpen) return;
+        dialOnOpen = false;
+        dial();
+      });
       created.on('error', (error) => {
         // Nobody answers at that address: the teacher's computer is off, or Happy Hallways is closed on it.
         if (error.type === 'peer-unavailable' || error.type === 'network' || error.type === 'server-error') {

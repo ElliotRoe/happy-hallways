@@ -16,7 +16,7 @@ import {
 import { clock } from './clock.svelte';
 import { connectionReport, watchConnection } from './diagnostics';
 import { newId } from './passes';
-import { createPeer, keepAlive, pairingPrefix } from './peer';
+import { createPeer, keepAlive, leaveServerSoon, pairingPrefix, rejoinServer } from './peer';
 import { perform } from './door.svelte';
 import type { KioskMessage, LaptopMessage } from './types';
 
@@ -46,6 +46,30 @@ let kioskConnection: DataConnection | null = null;
 let pairingPeer: Peer | null = null;
 let starting: Promise<void> | null = null;
 let pairingTimer = 0;
+/**
+ * When this tab opened or last saw its own kiosk link drop. A kiosk note older
+ * than that is not a sign the kiosk is online through another tab.
+ */
+let droppedHereAt = Date.now();
+
+/**
+ * The laptop is dialled, never dials. It needs the matchmaking server only
+ * while a kiosk may still be looking for it: the paired one isn't connected
+ * yet, or a replaced one still owes returns. Otherwise it leaves the server and
+ * comes back the moment its kiosk link drops. See docs/adr/0025.
+ */
+function everyKioskLinked() {
+  return account.kiosk?.kind === 'device' && !!kioskConnection?.open && !account.replacedKiosks.length;
+}
+
+function settleServer(): Promise<void> {
+  if (!peer || peer.destroyed) return Promise.resolve();
+  if (everyKioskLinked()) {
+    leaveServerSoon(peer, everyKioskLinked);
+    return Promise.resolve();
+  }
+  return rejoinServer(peer);
+}
 
 function send(connection: DataConnection | null, message: LaptopMessage) {
   if (connection?.open) connection.send(message);
@@ -59,7 +83,7 @@ function send(connection: DataConnection | null, message: LaptopMessage) {
 export function reconnectNow() {
   if (account.kiosk?.kind !== 'device' || kioskOnline()) return;
   if (link.status === 'taken') link.status = 'offline';
-  if (peer && !peer.destroyed && peer.disconnected) peer.reconnect();
+  if (peer && !peer.destroyed && peer.disconnected) rejoinServer(peer);
   else if (!peer || peer.destroyed) {
     peer = null;
     refreshLink();
@@ -74,7 +98,10 @@ export function reconnectNow() {
 export function kioskOnline() {
   if (link.status === 'live') return true;
   const seen = account.kiosk?.kind === 'device' ? account.kiosk.lastSeenAt : undefined;
-  return link.status === 'taken' && !!seen && clock.now - new Date(seen).getTime() < 30_000;
+  if (!seen || clock.now - new Date(seen).getTime() >= 30_000) return false;
+  // While the tab with the kiosk link is off the matchmaking server, this tab
+  // may hold the address itself and still not be the one the kiosk talks to.
+  return link.status === 'taken' || (link.status === 'offline' && new Date(seen).getTime() > droppedHereAt);
 }
 
 /** One line saying whether the kiosk is working, for the status box and Home. */
@@ -132,7 +159,9 @@ export async function refreshLink() {
   if (link.status === 'taken') return;
   if (link.status !== 'live') link.status = paired ? 'offline' : 'off';
   // Several screens call this at once; only the first may claim the address.
-  if (peer || starting) return;
+  if (starting) return;
+  // A kiosk was added, replaced or let go: be findable again if anyone may dial.
+  if (peer) return settleServer();
   starting = createPeer(account.laptopPeerId).then(async (created) => {
     peer = created;
     created.on('connection', accept);
@@ -188,6 +217,7 @@ function acceptCurrent(connection: DataConnection) {
     link.status = 'live';
     markKioskSeen();
     send(connection, { type: 'setup', setup: doorSetup() });
+    settleServer();
   });
   connection.on('data', (data) => {
     const message = data as KioskMessage;
@@ -215,6 +245,9 @@ function acceptCurrent(connection: DataConnection) {
     if (kioskConnection !== connection) return;
     kioskConnection = null;
     link.status = 'offline';
+    droppedHereAt = Date.now();
+    // The kiosk will dial again; be there for it.
+    settleServer();
   });
 }
 

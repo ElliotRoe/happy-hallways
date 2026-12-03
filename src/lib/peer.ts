@@ -121,9 +121,14 @@ export async function createPeer(id?: string): Promise<Peer> {
 
   let delay = 3000;
   let timer = 0;
-  peer.on('open', () => (delay = 3000));
+  peer.on('open', () => {
+    delay = 3000;
+    resting.delete(peer);
+  });
   peer.on('disconnected', () => {
     clearTimeout(timer);
+    // We left on purpose (leaveServerSoon); rejoinServer brings it back when it's needed.
+    if (resting.has(peer)) return;
     timer = window.setTimeout(() => {
       if (!peer.destroyed && peer.disconnected) peer.reconnect();
     }, delay);
@@ -131,10 +136,63 @@ export async function createPeer(id?: string): Promise<Peer> {
   });
   peer.on('close', () => {
     clearTimeout(timer);
+    clearTimeout(leaveTimers.get(peer));
     clearInterval(refreshRelay);
     live.delete(peer);
   });
   return peer;
+}
+
+/**
+ * The matchmaking server only introduces devices. Once a direct link is open,
+ * the link carries everything, so a device that isn't waiting for anyone else
+ * to call it can leave the server and free its place there. Its open links keep
+ * working. See docs/adr/0025.
+ */
+export const leaveAfterMs = 3000;
+
+/** Peers that left the server on purpose, so createPeer doesn't bring them straight back. */
+const resting = new WeakSet<Peer>();
+const leaveTimers = new WeakMap<Peer, number>();
+
+/**
+ * Leaves the matchmaking server in a few seconds (so the last setup messages
+ * between the two devices still get through), if `stillLinked()` says the
+ * device has every link it needs by then.
+ */
+export function leaveServerSoon(peer: Peer, stillLinked: () => boolean) {
+  clearTimeout(leaveTimers.get(peer));
+  leaveTimers.set(
+    peer,
+    window.setTimeout(() => {
+      if (peer.destroyed || peer.disconnected || !stillLinked()) return;
+      resting.add(peer);
+      peer.disconnect();
+    }, leaveAfterMs),
+  );
+}
+
+/** Whether this peer left the server on purpose and hasn't come back yet. */
+export function isResting(peer: Peer | null) {
+  return !!peer && resting.has(peer) && peer.disconnected && !peer.destroyed;
+}
+
+/**
+ * Comes back to the matchmaking server under the same address, to dial again
+ * or to be found again. Resolves once registered (or after 10 seconds, or on
+ * an error), and straight away if the peer is already there.
+ */
+export function rejoinServer(peer: Peer): Promise<void> {
+  clearTimeout(leaveTimers.get(peer));
+  resting.delete(peer);
+  if (peer.destroyed || peer.open) return Promise.resolve();
+  const registered = new Promise<void>((resolve) => {
+    peer.once('open', () => resolve());
+    peer.once('error', () => resolve());
+    setTimeout(resolve, 10_000);
+  });
+  if (peer.disconnected) peer.reconnect();
+  return registered;
 }
 
 /**

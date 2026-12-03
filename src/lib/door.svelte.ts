@@ -18,7 +18,7 @@ import { destinationCounts, passesLeftText, skipsAllowance, usedBy, usedUpText }
 import { connectionReport, watchConnection, type ConnectionWatch } from './diagnostics';
 import { limitFor, lineOf } from './limits';
 import { dueTime, endUnseen, newId, now } from './passes';
-import { createPeer, keepAlive, pairingPrefix } from './peer';
+import { createPeer, keepAlive, leaveServerSoon, pairingPrefix, rejoinServer } from './peer';
 import { displayName } from './roster';
 import { formatClock, noPassAt } from './schedule';
 import type {
@@ -980,6 +980,9 @@ function dial() {
   attempt.on('open', () => {
     keepAlive(attempt);
     door.status = 'live';
+    // The kiosk only ever dials, so once linked it needs nothing more from the matchmaking server.
+    const linked = peer;
+    if (linked) leaveServerSoon(linked, () => connection === attempt && attempt.open);
     if (device.legacyPasses?.length) send({ type: 'passes', passes: $state.snapshot(device.legacyPasses) });
     if (device.returns.length) send({ type: 'returns', returns: $state.snapshot(device.returns) });
     if (device.arrivals?.length) send({ type: 'arrivals', arrivals: $state.snapshot(device.arrivals) });
@@ -989,6 +992,8 @@ function dial() {
     if (connection !== attempt) return;
     connection = null;
     if (door.status === 'live') door.status = 'offline';
+    // Come back to the matchmaking server to dial again; its 'open' dials the laptop.
+    if (peer && !peer.destroyed && door.device) rejoinServer(peer);
   });
 }
 
@@ -1019,7 +1024,7 @@ export function reconnectNow() {
     connectToLaptop();
   } else if (peer.disconnected) {
     // Once the matchmaking server answers, 'open' dials the laptop.
-    peer.reconnect();
+    rejoinServer(peer);
   } else {
     dial();
   }
