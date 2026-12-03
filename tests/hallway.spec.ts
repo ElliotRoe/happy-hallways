@@ -190,6 +190,59 @@ test('a paired device runs the door and syncs to the laptop', async ({ browser }
   await expect(tablet.getByRole('button', { name: /Maya Ca\..*In class/ })).toBeVisible({ timeout: 15_000 });
 });
 
+/**
+ * The addresses registered on the matchmaking server right now. Only a local
+ * PeerJS server started with --allow_discovery answers this; set PEER_SERVER
+ * to its address (see playwright.local-peer.config.ts).
+ */
+async function registeredAddresses(): Promise<string[] | null> {
+  try {
+    const response = await fetch(`${process.env.PEER_SERVER}/peerjs/peerjs/peers`);
+    return response.ok ? ((await response.json()) as string[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+test('once linked, the kiosk and the laptop leave the matchmaking server, and come back when the link drops', async ({ browser }) => {
+  const laptop = await (await browser.newContext()).newPage();
+  const tablet = await (await browser.newContext()).newPage();
+
+  await createClassWithRoster(laptop, 'Period 3');
+  await setPin(laptop);
+  await laptop.getByRole('button', { name: 'Pair a device' }).click();
+  await expect(laptop.getByText(/Waiting for the device/)).toBeVisible({ timeout: 20_000 });
+  await tablet.goto(`/door?code=${(await laptop.locator('.pair-code').textContent())!.trim()}`);
+  await expect(tablet.getByRole('heading', { name: 'Tap your name' })).toBeVisible({ timeout: 30_000 });
+  await expect(laptop.locator('.status-box')).toContainText('Kiosk online', { timeout: 10_000 });
+  await laptop.getByRole('button', { name: 'Close' }).click();
+
+  // Both ends leave the server a few seconds after linking (peer.ts, leaveAfterMs); the link keeps working.
+  if (process.env.PEER_SERVER) {
+    await expect.poll(registeredAddresses, { timeout: 15_000 }).toEqual([]);
+  } else {
+    await laptop.waitForTimeout(5_000);
+  }
+  await tablet.getByRole('button', { name: /Maya Ca\./ }).click();
+  await tablet.getByRole('button', { name: /^Bathroom 1/ }).click();
+  await expect(tablet.getByText('Pass approved', { exact: true })).toBeVisible();
+  await tablet.getByRole('button', { name: 'Done' }).click();
+
+  // The kiosk reloads: its link drops, so the laptop comes back to the server and the new kiosk page finds it.
+  await tablet.reload();
+  await expect(tablet.getByRole('heading', { name: 'Tap your name' })).toBeVisible({ timeout: 30_000 });
+  await expect(laptop.locator('.status-box')).toContainText('Kiosk online', { timeout: 30_000 });
+
+  // The laptop reloads: the kiosk, off the server by now, comes back to it and dials the new laptop page.
+  await laptop.waitForTimeout(5_000);
+  await laptop.reload();
+  await expect(laptop.locator('.status-box')).toContainText('Kiosk online', { timeout: 45_000 });
+  await goHome(laptop);
+  await expect(laptop.locator('.stat', { hasText: 'Out of class now' })).toContainText('1', { timeout: 15_000 });
+  await laptop.getByRole('button', { name: 'Mark back' }).click();
+  await expect(tablet.getByRole('button', { name: /Maya Ca\..*In class/ })).toBeVisible({ timeout: 15_000 });
+});
+
 test('a device paired from a second tab connects to the tab already holding the laptop address', async ({ browser }) => {
   const laptop = await browser.newContext();
   const olderTab = await laptop.newPage();
