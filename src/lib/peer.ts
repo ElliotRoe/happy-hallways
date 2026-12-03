@@ -19,21 +19,24 @@ export const studentLinkPrefix = 'hallway-room-';
  * when the main one is full.
  *
  * Set VITE_PEER_HOST (and VITE_PEER_PORT, VITE_PEER_PATH, VITE_PEER_SECURE) in
- * .env.local to use one other server instead, e.g. a local `peerjs` server while testing.
+ * .env.local to use one other server instead, e.g. a local `peerjs` server while testing,
+ * and VITE_PEER_OVERFLOW_PORT to add a second local one on that port.
  */
 export type Server = { names: string[]; port: number; path: string; secure: boolean };
 
 const env = import.meta.env ?? {};
 const standard = { port: 443, path: '/peerjs', secure: true };
-export const servers: Server[] = env.VITE_PEER_HOST
-  ? [
-      {
-        names: [env.VITE_PEER_HOST as string],
-        port: Number(env.VITE_PEER_PORT || 443),
-        path: (env.VITE_PEER_PATH as string) || '/peerjs',
-        secure: env.VITE_PEER_SECURE !== 'false',
-      },
-    ]
+const local: Server | null = env.VITE_PEER_HOST
+  ? {
+      names: [env.VITE_PEER_HOST as string],
+      port: Number(env.VITE_PEER_PORT || 443),
+      path: (env.VITE_PEER_PATH as string) || '/peerjs',
+      secure: env.VITE_PEER_SECURE !== 'false',
+    }
+  : null;
+// VITE_PEER_OVERFLOW_PORT adds a second local server on that port, to test overflow.
+export const servers: Server[] = local
+  ? [local, ...(env.VITE_PEER_OVERFLOW_PORT ? [{ ...local, port: Number(env.VITE_PEER_OVERFLOW_PORT) }] : [])]
   : [
       { ...standard, names: ['peer.happyhallways.com', 'peer.teacher.dev'] },
       { ...standard, names: ['peer2.happyhallways.com'] },

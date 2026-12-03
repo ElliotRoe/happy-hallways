@@ -1672,3 +1672,53 @@ test('with PINs off, tapping a name goes straight to the destinations', async ({
   await expect(page.getByText('Type your PIN')).toBeHidden();
   await expect(page.getByText('Where are you going?')).toBeVisible();
 });
+
+/**
+ * Overflow: the teacher's computer finds the main matchmaking server full and
+ * registers on the overflow one; the kiosk and a student's phone start on the
+ * main server, don't find it there, and move over. Needs two local PeerJS
+ * servers: VITE_PEER_HOST/PORT for the main one and VITE_PEER_OVERFLOW_PORT
+ * for the other, given to both the dev server and this test.
+ */
+test('when the main matchmaking server is full, devices still find each other on the overflow server', async ({ browser }) => {
+  test.skip(!process.env.VITE_PEER_OVERFLOW_PORT, 'needs two local matchmaking servers');
+  const main = `http://${process.env.VITE_PEER_HOST}:${process.env.VITE_PEER_PORT}`;
+  const laptop = await (await browser.newContext()).newPage();
+  const tablet = await (await browser.newContext()).newPage();
+  const student = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage();
+  // The main server answers the teacher's computer the way a full one does.
+  await laptop.route(`${main}/peerjs/peerjs/id`, (route) => route.fulfill({ status: 503, body: 'Service Unavailable' }));
+  await skipTips(laptop);
+
+  await createClassWithRoster(laptop, 'Period 7');
+  await setPin(laptop);
+  await laptop.getByRole('button', { name: 'Pair a device' }).click();
+  await expect(laptop.getByText(/Waiting for the device/)).toBeVisible({ timeout: 20_000 });
+  // The teacher's computer waits for the kiosk on the overflow server, not the main one.
+  const overflow = `http://${process.env.VITE_PEER_HOST}:${process.env.VITE_PEER_OVERFLOW_PORT}`;
+  const peers = async (server: string) => (await (await fetch(`${server}/peerjs/peerjs/peers`)).json()) as string[];
+  const pairing = (ids: string[]) => ids.some((id) => id.startsWith('hallway-pair-'));
+  expect(pairing(await peers(overflow))).toBe(true);
+  expect(pairing(await peers(main))).toBe(false);
+  await tablet.goto(`/door?code=${(await laptop.locator('.pair-code').textContent())!.trim()}`);
+  await expect(tablet.getByRole('heading', { name: 'Tap your name' })).toBeVisible({ timeout: 45_000 });
+  await expect(laptop.locator('.status-box')).toContainText('Kiosk online', { timeout: 30_000 });
+  await laptop.getByRole('button', { name: 'Close' }).click();
+
+  await tablet.getByRole('button', { name: /Maya Ca\./ }).click();
+  await tablet.getByRole('button', { name: /^Bathroom 1/ }).click();
+  await expect(tablet.getByText('Pass approved', { exact: true })).toBeVisible();
+  await tablet.getByRole('button', { name: 'Done' }).click();
+  await goHome(laptop);
+  await expect(laptop.locator('.stat', { hasText: 'Out of class now' })).toContainText('1', { timeout: 15_000 });
+
+  // The kiosk reloads and finds the teacher's computer on the overflow server again.
+  await laptop.waitForTimeout(5_000);
+  await tablet.reload();
+  await expect(laptop.locator('.status-box')).toContainText('Kiosk online', { timeout: 45_000 });
+
+  // A student's phone does the same for the Student link.
+  const url = await openStudentLink(laptop);
+  await student.goto(url);
+  await expect(student.getByRole('heading', { name: 'Period 7' })).toBeVisible({ timeout: 45_000 });
+});
