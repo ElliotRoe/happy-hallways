@@ -18,7 +18,7 @@ entirely in the browser:
   door device enters or scans it once.
 - A paired kiosk talks **directly** to the laptop using
   [PeerJS](https://peerjs.com) (WebRTC). Our matchmaking server,
-  `peer.happyhallways.com` (or `peer.teacher.dev` where that is blocked), only introduces the two devices. On networks that block
+  `peer.happyhallways.com` (or `peer.teacher.dev` where that is blocked), only introduces the two devices. When it is full, devices use the overflow server `peer2.happyhallways.com` instead; a device that dials another looks on both (see `src/lib/peer.ts`). On networks that block
   direct connections, the encrypted data is relayed through Cloudflare's TURN
   relay, which can't read it (see SECURITY.md).
 - The kiosk is in charge of the door. It decides who may leave, and it keeps
@@ -55,8 +55,9 @@ tests.
 ### Testing pairing against a local matchmaking server
 
 Pairing uses `peer.happyhallways.com` by default, falling back to
-`peer.teacher.dev` (the same server) if a school filter blocks it. To test against a matchmaking
-server on your own machine instead:
+`peer.teacher.dev` (the same server) if a school filter blocks it, and to
+`peer2.happyhallways.com` (a second server) when the main one is full. To test against a matchmaking
+server on your own machine instead (this replaces all of them):
 
 ```bash
 bunx --package peer peerjs --port 9000 --path /hallway

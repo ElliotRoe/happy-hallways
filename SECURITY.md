@@ -61,7 +61,8 @@ or regulation.
 ## The connection between kiosk and laptop
 
 - Hallway's matchmaking server (`peer.happyhallways.com`, also reachable as
-  `peer.teacher.dev`; a standard PeerJS server)
+  `peer.teacher.dev`; a standard PeerJS server), or its overflow server
+  `peer2.happyhallways.com` when the main one is full,
   introduces the two devices. It sees their randomly generated addresses but
   stores nothing and never receives pass data.
 - Pass data travels over WebRTC's encrypted channel, directly between the

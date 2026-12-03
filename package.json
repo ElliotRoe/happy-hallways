@@ -22,6 +22,7 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "format": "prettier --write .",
     "test": "playwright test",
+    "test:unit": "bun test src",
     "icons": "node scripts/generate-icons.mjs",
     "demo": "bun scripts/make-demo.ts",
     "guides:screenshots": "playwright test -c playwright.guides.config.ts"

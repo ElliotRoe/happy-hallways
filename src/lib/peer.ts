@@ -7,20 +7,37 @@ export const pairingPrefix = 'hallway-pair-';
 export const studentLinkPrefix = 'hallway-room-';
 
 /**
- * Happy Hallways' own matchmaking server (a standard PeerJS server). It only
- * introduces devices to each other; it stores nothing. Both names point at the
- * same server, so a kiosk and a laptop that reach it by different names still
- * find each other. Some school filters block teacher.dev, so it is the fallback.
+ * Happy Hallways' own matchmaking servers (standard PeerJS servers). They only
+ * introduce devices to each other; they store nothing. Each server can hold
+ * about 1,000 open connections; when it is full it answers 503.
+ *
+ * Two devices only find each other on the SAME server. So the list below is
+ * servers, each with the names it can be reached by: both names of the main
+ * server point at one machine, so a kiosk and a laptop that reach it by
+ * different names still find each other. Some school filters block
+ * teacher.dev, so it is the fallback name. The second server is overflow, for
+ * when the main one is full.
+ *
  * Set VITE_PEER_HOST (and VITE_PEER_PORT, VITE_PEER_PATH, VITE_PEER_SECURE) in
- * .env.local to point at another one, e.g. a local `peerjs` server while testing.
+ * .env.local to use one other server instead, e.g. a local `peerjs` server while testing.
  */
-const env = import.meta.env;
-const hosts = env.VITE_PEER_HOST ? [env.VITE_PEER_HOST as string] : ['peer.happyhallways.com', 'peer.teacher.dev'];
-const server = {
-  port: Number(env.VITE_PEER_PORT || 443),
-  path: (env.VITE_PEER_PATH as string) || '/peerjs',
-  secure: env.VITE_PEER_SECURE !== 'false',
-};
+export type Server = { names: string[]; port: number; path: string; secure: boolean };
+
+const env = import.meta.env ?? {};
+const standard = { port: 443, path: '/peerjs', secure: true };
+export const servers: Server[] = env.VITE_PEER_HOST
+  ? [
+      {
+        names: [env.VITE_PEER_HOST as string],
+        port: Number(env.VITE_PEER_PORT || 443),
+        path: (env.VITE_PEER_PATH as string) || '/peerjs',
+        secure: env.VITE_PEER_SECURE !== 'false',
+      },
+    ]
+  : [
+      { ...standard, names: ['peer.happyhallways.com', 'peer.teacher.dev'] },
+      { ...standard, names: ['peer2.happyhallways.com'] },
+    ];
 
 /**
  * Google's public STUN server only tells each device its own network address.
@@ -54,36 +71,161 @@ async function iceServers(): Promise<RTCIceServer[]> {
 }
 
 /**
- * Finds the first matchmaking server name this device can reach, by asking it
- * for a spare address the way PeerJS itself would. Once one works, this page
- * keeps using it. If none answer, PeerJS tries the last one and reports why.
+ * What a server said when asked for a spare address, the way PeerJS itself asks:
+ * 'open' (it gave one), 'full' (it answered 503) or 'unreachable' (blocked or offline).
  */
-let reachableHost: string | null = null;
+export type Answer = 'open' | 'full' | 'unreachable';
 
-async function pickHost(): Promise<string> {
-  if (reachableHost) return reachableHost;
-  if (hosts.length === 1) return hosts[0];
-  for (const host of hosts) {
-    const address = `${server.secure ? 'https' : 'http'}://${host}:${server.port}${server.path}/peerjs/id`;
+/** For each server, the name this device last reached it by. It is tried first next time. */
+const reachableName = new Map<Server, string>();
+
+export const hostFor = (server: Server) => reachableName.get(server) ?? server.names[server.names.length - 1];
+
+export async function probe(server: Server): Promise<Answer> {
+  const known = reachableName.get(server);
+  const names = known ? [known, ...server.names.filter((name) => name !== known)] : server.names;
+  for (const name of names) {
+    const address = `${server.secure ? 'https' : 'http'}://${name}:${server.port}${server.path}/peerjs/id`;
     try {
       const response = await fetch(address, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
       // A filter's block page can also answer "OK", so check it really sent an address.
-      if (response.ok && /^[\w-]{8,}$/.test((await response.text()).trim())) return (reachableHost = host);
+      if (response.ok && /^[\w-]{8,}$/.test((await response.text()).trim())) {
+        reachableName.set(server, name);
+        return 'open';
+      }
+      if (response.status === 503) {
+        reachableName.set(server, name);
+        return 'full';
+      }
     } catch {
       // Blocked or offline; try the next name.
     }
   }
-  return hosts[hosts.length - 1];
+  return 'unreachable';
+}
+
+/**
+ * The first server in `order` that has room. If none answers, the first one:
+ * PeerJS then reports why, and the device tries again later.
+ */
+export async function chooseServer(order: Server[], ask = probe): Promise<Server> {
+  if (order.length === 1 && order[0].names.length === 1) return order[0];
+  for (const server of order) if ((await ask(server)) === 'open') return server;
+  return order[0];
+}
+
+/** The server where a device this page dialed last answered. Callers start there. */
+let calleeLastFoundOn: Server | null = null;
+const callerOrder = () => (calleeLastFoundOn ? [calleeLastFoundOn, ...servers.filter((each) => each !== calleeLastFoundOn)] : servers);
+
+/** Which server each connection is on, and the last one used, for a support report. */
+const serverOf = new WeakMap<object, Server>();
+let lastUsed = '';
+
+export function noteServer(peer: object, server: Server) {
+  serverOf.set(peer, server);
+  lastUsed = hostFor(server) + (server === servers[0] ? '' : ' (overflow server)');
+}
+
+/**
+ * PeerJS fixes a connection's server address when it is made. This changes it,
+ * so the next reconnect() goes to `server`. It relies on PeerJS 1.5's socket
+ * keeping the address in `_baseUrl`; tests check it against the real library.
+ */
+export function pointAt(peer: Peer, server: Server) {
+  const host = hostFor(server);
+  const path = `/${server.path.replace(/^\/|\/$/g, '')}/`;
+  Object.assign(peer.options, { host, port: server.port, path, secure: server.secure });
+  const socket = peer.socket as unknown as { _baseUrl: string };
+  socket._baseUrl = `${server.secure ? 'wss' : 'ws'}://${host}:${server.port}${path}peerjs?key=${peer.options.key}`;
+  noteServer(peer, server);
 }
 
 /** How this page is set up to connect, for a support report. */
 export function connectionSetup() {
   const relayRoutes = relay?.servers.flatMap((server) => [server.urls].flat()) ?? [];
   return {
-    matchmakingServer: reachableHost ?? hosts.join(' or ') + ' (not reached yet)',
+    matchmakingServer: lastUsed || servers.map((server) => server.names.join(' or ')).join(', then ') + ' (not reached yet)',
     relay: relay ? `${relayRoutes.length} routes` : `no logins (${relayProblem || 'not asked yet'})`,
     relayOnly: iceTransportPolicy === 'relay',
   };
+}
+
+/** After looking on every server and finding nobody, a caller waits this long before looking on the others again. */
+const searchAgainMs = 60_000;
+
+/** The parts of a Peer that hopping uses, so tests can use a stand-in. */
+type Caller = Pick<Peer, 'emit' | 'connect' | 'disconnect' | 'reconnect' | 'destroyed' | 'disconnected'>;
+
+/**
+ * A device that dials another may be on a different server than the one it
+ * dials. When its server says "nobody at that address" (peer-unavailable),
+ * this moves it to the next server with room and reconnects, without passing
+ * the error on. The page dials again on 'open', as it does after any
+ * reconnect. Only when no server has the address does the page hear the
+ * error; the device then goes back to the server it starts from, and waits a
+ * minute before looking on the others again, however often the page redials.
+ */
+export function hopWhenCalleeMissing(peer: Caller, tools = { probe, moveTo: pointAt as (peer: Caller, server: Server) => void }) {
+  let tried = new Set<Server>();
+  let searchedAt = 0;
+  let hopping = false;
+  const emit = peer.emit.bind(peer) as (event: string, ...args: unknown[]) => boolean;
+  const connect = peer.connect.bind(peer);
+
+  /** Reconnects on `server` if it has room. */
+  async function move(server: Server) {
+    if ((await tools.probe(server)) !== 'open' || peer.destroyed || peer.disconnected) return false;
+    peer.disconnect();
+    tools.moveTo(peer, server);
+    peer.reconnect();
+    return true;
+  }
+
+  function gaveUp(error: unknown) {
+    tried = new Set();
+    searchedAt = Date.now();
+    const home = callerOrder()[0];
+    if (serverOf.get(peer) !== home) void move(home);
+    return emit('error', error);
+  }
+
+  async function hop(next: Server, error: unknown) {
+    hopping = true;
+    const moved = await move(next);
+    hopping = false;
+    if (moved) tried.add(next);
+    else if (!peer.destroyed) gaveUp(error);
+  }
+
+  peer.emit = ((event: string, ...args: unknown[]) => {
+    const error = args[0] as { type?: string } | undefined;
+    if (event !== 'error' || error?.type !== 'peer-unavailable' || hopping) return emit(event, ...args);
+    if (Date.now() - searchedAt < searchAgainMs) return emit(event, ...args);
+    const here = serverOf.get(peer);
+    if (here) tried.add(here);
+    const next = servers.find((server) => !tried.has(server));
+    if (!next) return gaveUp(error);
+    void hop(next, error);
+    return true;
+  }) as Caller['emit'];
+
+  peer.connect = ((...args: Parameters<Caller['connect']>) => {
+    const connection = connect(...args);
+    connection?.on('open', () => {
+      calleeLastFoundOn = serverOf.get(peer) ?? null;
+      tried = new Set();
+      searchedAt = 0;
+    });
+    return connection;
+  }) as Caller['connect'];
+}
+
+/** For tests: forget what this page has learned about the servers. */
+export function forgetServers() {
+  reachableName.clear();
+  calleeLastFoundOn = null;
+  lastUsed = '';
 }
 
 /** Every connection this page opened, so they can all be closed when it goes away. */
@@ -104,14 +246,30 @@ if (typeof window !== 'undefined') window.addEventListener('pagehide', releaseAl
 import.meta.hot?.dispose(releaseAll);
 
 /**
- * Opens a connection to our matchmaking server. If it drops, it tries
- * again after 3 seconds, then 6, 12… up to a minute, so an unreachable server
- * is not hammered.
+ * Opens a connection to a matchmaking server. With an `id`, this device waits
+ * for calls at that address: it takes the main server if it has room, else the
+ * overflow one. Without one, it places calls, starts where the last device it
+ * dialed was found, and hops servers when the device it dials isn't there.
+ *
+ * If the connection drops, it tries again after 3 seconds, then 6, 12… up to
+ * a minute, so an unreachable server is not hammered. Each time, it picks a
+ * server afresh in the same order, so a device that waits for calls goes back
+ * to the main server once it has room.
  */
 export async function createPeer(id?: string): Promise<Peer> {
   const { Peer } = await import('peerjs');
-  const options = { ...server, host: await pickHost(), config: { iceServers: await iceServers(), iceTransportPolicy } };
+  const order = () => (id ? servers : callerOrder());
+  const server = await chooseServer(order());
+  const options = {
+    host: hostFor(server),
+    port: server.port,
+    path: server.path,
+    secure: server.secure,
+    config: { iceServers: await iceServers(), iceTransportPolicy },
+  };
   const peer = id ? new Peer(id, options) : new Peer(options);
+  noteServer(peer, server);
+  if (!id) hopWhenCalleeMissing(peer);
   live.add(peer);
 
   // Pages stay open for days, so swap in fresh relay logins before the old ones expire.
@@ -124,8 +282,12 @@ export async function createPeer(id?: string): Promise<Peer> {
   peer.on('open', () => (delay = 3000));
   peer.on('disconnected', () => {
     clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      if (!peer.destroyed && peer.disconnected) peer.reconnect();
+    timer = window.setTimeout(async () => {
+      if (peer.destroyed || !peer.disconnected) return;
+      const next = await chooseServer(order());
+      if (peer.destroyed || !peer.disconnected) return;
+      if (next !== serverOf.get(peer)) pointAt(peer, next);
+      peer.reconnect();
     }, delay);
     delay = Math.min(delay * 2, 60_000);
   });
