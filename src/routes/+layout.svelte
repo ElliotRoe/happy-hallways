@@ -12,7 +12,8 @@
 
 <!-- Temporary: remove once kiosk connections are back to normal. -->
 <p class="status-banner" role="status">
-  We are experiencing issues with kiosks connecting to teacher devices, and we are working to resolve them.
+  Connections between kiosks and teacher computers have stabilized. Still having trouble?
+  Email <a href="mailto:support@teacher.dev">support@teacher.dev</a>.
 </p>
 
 <!-- Saved data that couldn't be read: nothing else runs, so nothing can save over it. -->
@@ -32,5 +33,10 @@
     font-weight: 600;
     text-align: center;
     line-height: 1.4;
+  }
+
+  .status-banner a {
+    color: inherit;
+    text-decoration: underline;
   }
 </style>
