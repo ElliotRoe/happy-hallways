@@ -1680,14 +1680,17 @@ test('with PINs off, tapping a name goes straight to the destinations', async ({
  * servers: VITE_PEER_HOST/PORT for the main one and VITE_PEER_OVERFLOW_PORT
  * for the other, given to both the dev server and this test.
  */
-test('when the main matchmaking server is full, devices still find each other on the overflow server', async ({ browser }) => {
+for (const full of ['answers 503', 'refuses connections']) test(`when the main matchmaking server ${full}, devices still find each other on the overflow server`, async ({ browser }) => {
   test.skip(!process.env.VITE_PEER_OVERFLOW_PORT, 'needs two local matchmaking servers');
   const main = `http://${process.env.VITE_PEER_HOST}:${process.env.VITE_PEER_PORT}`;
   const laptop = await (await browser.newContext()).newPage();
   const tablet = await (await browser.newContext()).newPage();
   const student = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage();
-  // The main server answers the teacher's computer the way a full one does.
-  await laptop.route(`${main}/peerjs/peerjs/id`, (route) => route.fulfill({ status: 503, body: 'Service Unavailable' }));
+  // The main server answers the teacher's computer the way a full one does: either
+  // 503 when asked for an address, or (as in production) an address, then
+  // the connection itself refused.
+  if (full === 'answers 503') await laptop.route(`${main}/peerjs/peerjs/id`, (route) => route.fulfill({ status: 503, body: 'Service Unavailable' }));
+  else await laptop.routeWebSocket(new RegExp(`^ws://${process.env.VITE_PEER_HOST}:${process.env.VITE_PEER_PORT}/`), (socket) => socket.close());
   await skipTips(laptop);
 
   await createClassWithRoster(laptop, 'Period 7');

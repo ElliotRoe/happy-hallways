@@ -108,13 +108,46 @@ export async function probe(server: Server): Promise<Answer> {
 }
 
 /**
- * The first server in `order` that has room. If none answers, the first one:
- * PeerJS then reports why, and the device tries again later.
+ * A full server can still hand out addresses (the /id request answers 200)
+ * while refusing the connection itself (503 on the WebSocket). So when a
+ * server refuses a connection before it opens, this page counts it as full
+ * for a while and tries the others first.
+ */
+export const refusedForMs = 10 * 60_000;
+const refusedAt = new Map<Server, number>();
+
+export function noteRefused(server: Server, at = Date.now()) {
+  refusedAt.set(server, at);
+}
+
+const refusedLately = (server: Server, now: number) => now - (refusedAt.get(server) ?? -Infinity) < refusedForMs;
+
+/**
+ * `order`, with servers that refused this page lately moved to the back,
+ * the one that refused longest ago first among them.
+ */
+export function admittingFirst(order: Server[], now = Date.now()): Server[] {
+  const admitting = order.filter((server) => !refusedLately(server, now));
+  const refused = order
+    .filter((server) => refusedLately(server, now))
+    .sort((a, b) => (refusedAt.get(a) ?? 0) - (refusedAt.get(b) ?? 0));
+  return [...admitting, ...refused];
+}
+
+/** Whether a server other than `here` hasn't refused this page lately. */
+const otherAdmitting = (order: Server[], here: Server | undefined, now = Date.now()) =>
+  order.some((server) => server !== here && !refusedLately(server, now));
+
+/**
+ * The first server in `order` that has room, trying the ones that refused
+ * this page lately last. If none answers, the first of those: PeerJS then
+ * reports why, and the device tries again later.
  */
 export async function chooseServer(order: Server[], ask = probe): Promise<Server> {
   if (order.length === 1 && order[0].names.length === 1) return order[0];
-  for (const server of order) if ((await ask(server)) === 'open') return server;
-  return order[0];
+  const ranked = admittingFirst(order);
+  for (const server of ranked) if ((await ask(server)) === 'open') return server;
+  return ranked[0];
 }
 
 /** The server where a device this page dialed last answered. Callers start there. */
@@ -227,6 +260,7 @@ export function hopWhenCalleeMissing(peer: Caller, tools = { probe, moveTo: poin
 /** For tests: forget what this page has learned about the servers. */
 export function forgetServers() {
   reachableName.clear();
+  refusedAt.clear();
   calleeLastFoundOn = null;
   lastUsed = '';
 }
@@ -282,22 +316,45 @@ export async function createPeer(id?: string): Promise<Peer> {
 
   let delay = 3000;
   let timer = 0;
+  /** Whether the server let this connection in since it last (re)connected. */
+  let admitted = false;
+  /** Set when a server refused the connection and another one is worth trying straight away. */
+  let switching = false;
   peer.on('open', () => {
     delay = 3000;
+    admitted = true;
     resting.delete(peer);
   });
+
+  // A server that refuses the connection before it opens is full (see noteRefused).
+  // While another server may have room, the page doesn't hear about it: this
+  // moves to that server instead, and the page carries on when it opens.
+  const emit = peer.emit.bind(peer) as (event: string, ...args: unknown[]) => boolean;
+  peer.emit = ((event: string, ...args: unknown[]) => {
+    const type = (args[0] as { type?: string } | undefined)?.type ?? '';
+    const refusal = event === 'error' && !admitted && !resting.has(peer) && ['network', 'socket-error', 'socket-closed', 'server-error'].includes(type);
+    if (!refusal) return emit(event, ...args);
+    const here = serverOf.get(peer);
+    if (here) noteRefused(here);
+    switching = otherAdmitting(servers, here);
+    return switching ? true : emit(event, ...args);
+  }) as typeof peer.emit;
+
   peer.on('disconnected', () => {
     clearTimeout(timer);
+    admitted = false;
     // We left on purpose (leaveServerSoon); rejoinServer brings it back when it's needed.
     if (resting.has(peer)) return;
+    const wait = switching ? 500 : delay;
+    if (!switching) delay = Math.min(delay * 2, 60_000);
+    switching = false;
     timer = window.setTimeout(async () => {
       if (peer.destroyed || !peer.disconnected) return;
       const next = await chooseServer(order());
       if (peer.destroyed || !peer.disconnected) return;
       if (next !== serverOf.get(peer)) pointAt(peer, next);
       peer.reconnect();
-    }, delay);
-    delay = Math.min(delay * 2, 60_000);
+    }, wait);
   });
   peer.on('close', () => {
     clearTimeout(timer);

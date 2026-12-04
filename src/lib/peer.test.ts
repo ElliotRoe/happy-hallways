@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import type { Peer } from 'peerjs';
-import { chooseServer, forgetServers, hopWhenCalleeMissing, hostFor, noteServer, pointAt, probe, servers, type Answer, type Server } from './peer';
+import { admittingFirst, chooseServer, forgetServers, noteRefused, refusedForMs, hopWhenCalleeMissing, hostFor, noteServer, pointAt, probe, servers, type Answer, type Server } from './peer';
 
 const [main, overflow] = servers;
 const realFetch = globalThis.fetch;
@@ -189,5 +189,24 @@ describe('pointAt', () => {
     expect(socket._baseUrl).toBe(before.replace('peer.happyhallways.com', 'peer2.happyhallways.com'));
     expect(peer.options.host).toBe('peer2.happyhallways.com');
     peer.destroy();
+  });
+});
+
+describe('a server that refuses the connection', () => {
+  // A full server can still hand out addresses while refusing the WebSocket itself.
+  test('is tried last for ten minutes, even though it still hands out addresses', async () => {
+    serversAnswer({ 'peer.happyhallways.com': 'a1b2c3d4-e5f6', 'peer2.happyhallways.com': 'f6e5d4c3-b2a1' });
+    expect(await chooseServer(servers)).toBe(main);
+    noteRefused(main);
+    expect(await chooseServer(servers)).toBe(overflow);
+    noteRefused(main, Date.now() - refusedForMs - 1);
+    expect(await chooseServer(servers)).toBe(main);
+  });
+
+  test('when every server refused lately, the one that refused longest ago goes first', () => {
+    const now = Date.now();
+    noteRefused(main, now - 1_000);
+    noteRefused(overflow, now - 60_000);
+    expect(admittingFirst(servers, now)).toEqual([overflow, main]);
   });
 });
