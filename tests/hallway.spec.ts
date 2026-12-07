@@ -243,6 +243,65 @@ test('once linked, the kiosk and the laptop leave the matchmaking server, and co
   await expect(tablet.getByRole('button', { name: /Maya Ca\..*In class/ })).toBeVisible({ timeout: 15_000 });
 });
 
+/**
+ * Lets a test take a page's Wi-Fi away: no new connections, and the direct
+ * link to the other device goes quiet (setOffline alone doesn't touch WebRTC).
+ */
+function cuttableLink() {
+  const page = window as unknown as { wifiOff: boolean };
+  page.wifiOff = false;
+  const send = RTCDataChannel.prototype.send;
+  RTCDataChannel.prototype.send = function (this: RTCDataChannel, ...args: Parameters<RTCDataChannel['send']>) {
+    if (!page.wifiOff) send.apply(this, args);
+  };
+  const onmessage = Object.getOwnPropertyDescriptor(RTCDataChannel.prototype, 'onmessage')!;
+  Object.defineProperty(RTCDataChannel.prototype, 'onmessage', {
+    configurable: true,
+    get() {
+      return onmessage.get!.call(this);
+    },
+    set(handler) {
+      onmessage.set!.call(this, handler && ((event: MessageEvent) => !page.wifiOff && handler.call(this, event)));
+    },
+  });
+}
+
+async function setWifi(page: Page, on: boolean) {
+  await page.context().setOffline(!on);
+  await page.evaluate((off) => ((window as unknown as { wifiOff: boolean }).wifiOff = off), !on);
+}
+
+test("when the laptop's Wi-Fi drops, the kiosk is back within seconds of it returning, every time", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const laptopContext = await browser.newContext();
+  await laptopContext.addInitScript(cuttableLink);
+  const laptop = await laptopContext.newPage();
+  await skipTips(laptop);
+  const tablet = await (await browser.newContext()).newPage();
+
+  await createClassWithRoster(laptop, 'Period 3');
+  await setPin(laptop);
+  await laptop.getByRole('button', { name: 'Pair a device' }).click();
+  await expect(laptop.getByText(/Waiting for the device/)).toBeVisible({ timeout: 20_000 });
+  await tablet.goto(`/door?code=${(await laptop.locator('.pair-code').textContent())!.trim()}`);
+  await expect(tablet.getByText('Connected', { exact: true })).toBeVisible({ timeout: 30_000 });
+  await laptop.getByRole('button', { name: 'Close' }).click();
+
+  // Losing the network isn't the server being full: the laptop comes back where
+  // the kiosk looks for it, rather than on the overflow server a minute away.
+  for (let drop = 0; drop < 2; drop++) {
+    await laptop.waitForTimeout(8_000);
+    await setWifi(laptop, false);
+    await expect(tablet.getByText('Waiting for your teacher', { exact: false })).toBeVisible({ timeout: 30_000 });
+    await laptop.waitForTimeout(10_000);
+    await setWifi(laptop, true);
+    await expect(tablet.getByText('Connected', { exact: true })).toBeVisible({ timeout: 25_000 });
+  }
+  await tablet.getByRole('button', { name: /Maya Ca\./ }).click();
+  await tablet.getByRole('button', { name: /^Bathroom 1/ }).click();
+  await expect(tablet.getByText('Pass approved', { exact: true })).toBeVisible();
+});
+
 test('a device paired from a second tab connects to the tab already holding the laptop address', async ({ browser }) => {
   const laptop = await browser.newContext();
   const olderTab = await laptop.newPage();

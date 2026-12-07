@@ -18,7 +18,7 @@ import { destinationCounts, passesLeftText, skipsAllowance, usedBy, usedUpText }
 import { connectionReport, watchConnection, type ConnectionWatch } from './diagnostics';
 import { limitFor, lineOf } from './limits';
 import { dueTime, endUnseen, newId, now } from './passes';
-import { createPeer, keepAlive, leaveServerSoon, pairingPrefix, rejoinServer } from './peer';
+import { createPeer, keepAlive, leaveServerSoon, pairingPrefix, rejoinServer, searchEverywhereNext } from './peer';
 import { displayName } from './roster';
 import { formatClock, noPassAt } from './schedule';
 import type {
@@ -993,7 +993,11 @@ function dial() {
     connection = null;
     if (door.status === 'live') door.status = 'offline';
     // Come back to the matchmaking server to dial again; its 'open' dials the laptop.
-    if (peer && !peer.destroyed && door.device) rejoinServer(peer);
+    // The laptop may come back on the other server, so look on both straight away.
+    if (peer && !peer.destroyed && door.device) {
+      searchEverywhereNext(peer);
+      rejoinServer(peer);
+    }
   });
 }
 
@@ -1015,14 +1019,18 @@ export async function connectToLaptop() {
 /**
  * "Reconnect": try the teacher's computer right now. The kiosk keeps trying on
  * its own, but after a long outage it waits up to a minute between tries; this
- * skips the wait. It changes nothing else, so it needs no PIN.
+ * skips the wait, and looks for the laptop on every server. It changes nothing else, so it needs no PIN.
  */
 export function reconnectNow() {
   if (!door.device || door.status === 'live') return;
   if (!peer || peer.destroyed) {
     peer = null;
     connectToLaptop();
-  } else if (peer.disconnected) {
+    return;
+  }
+  // Look for the laptop on every server, not only where this kiosk last found it.
+  searchEverywhereNext(peer);
+  if (peer.disconnected) {
     // Once the matchmaking server answers, 'open' dials the laptop.
     rejoinServer(peer);
   } else {

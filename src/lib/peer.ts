@@ -120,6 +120,19 @@ export function noteRefused(server: Server, at = Date.now()) {
   refusedAt.set(server, at);
 }
 
+/**
+ * A connection that fails before it opens looks the same whether the server
+ * refused it or this device lost its network (Wi-Fi dropped). Only a server
+ * that still answers was full; one that can't be reached at all says nothing
+ * about the server, so the refusal is taken back. Resolves to whether it was
+ * the network.
+ */
+export async function wasNetwork(server: Server, ask = probe): Promise<boolean> {
+  if ((await ask(server)) !== 'unreachable') return false;
+  refusedAt.delete(server);
+  return true;
+}
+
 const refusedLately = (server: Server, now: number) => now - (refusedAt.get(server) ?? -Infinity) < refusedForMs;
 
 /**
@@ -190,6 +203,19 @@ export function connectionSetup() {
 /** After looking on every server and finding nobody, a caller waits this long before looking on the others again. */
 const searchAgainMs = 60_000;
 
+/** Per caller, starts a fresh search; see searchEverywhereNext. */
+const freshSearch = new WeakMap<object, () => void>();
+
+/**
+ * The next time the device this peer dials isn't found, look on every server
+ * again straight away, instead of waiting out the minute after the last search.
+ * For when the link just dropped (the other device may have moved server while
+ * it reconnected) and for "Reconnect".
+ */
+export function searchEverywhereNext(peer: object) {
+  freshSearch.get(peer)?.();
+}
+
 /** The parts of a Peer that hopping uses, so tests can use a stand-in. */
 type Caller = Pick<Peer, 'emit' | 'connect' | 'disconnect' | 'reconnect' | 'destroyed' | 'disconnected'>;
 
@@ -208,6 +234,10 @@ export function hopWhenCalleeMissing(peer: Caller, tools = { probe, moveTo: poin
   let hopping = false;
   const emit = peer.emit.bind(peer) as (event: string, ...args: unknown[]) => boolean;
   const connect = peer.connect.bind(peer);
+  freshSearch.set(peer, () => {
+    tried = new Set();
+    searchedAt = 0;
+  });
 
   /** Reconnects on `server` if it has room. */
   async function move(server: Server) {
@@ -320,6 +350,8 @@ export async function createPeer(id?: string): Promise<Peer> {
   let admitted = false;
   /** Set when a server refused the connection and another one is worth trying straight away. */
   let switching = false;
+  /** The server that last refused this connection, until it's checked that it wasn't this device's network. */
+  let refusedBy: Server | undefined;
   peer.on('open', () => {
     delay = 3000;
     admitted = true;
@@ -336,6 +368,7 @@ export async function createPeer(id?: string): Promise<Peer> {
     if (!refusal) return emit(event, ...args);
     const here = serverOf.get(peer);
     if (here) noteRefused(here);
+    refusedBy = here;
     switching = otherAdmitting(servers, here);
     return switching ? true : emit(event, ...args);
   }) as typeof peer.emit;
@@ -345,18 +378,40 @@ export async function createPeer(id?: string): Promise<Peer> {
     admitted = false;
     // We left on purpose (leaveServerSoon); rejoinServer brings it back when it's needed.
     if (resting.has(peer)) return;
-    const wait = switching ? 500 : delay;
-    if (!switching) delay = Math.min(delay * 2, 60_000);
+    const quick = switching;
+    if (!quick) delay = Math.min(delay * 2, 60_000);
     switching = false;
-    timer = window.setTimeout(async () => {
-      if (peer.destroyed || !peer.disconnected) return;
-      const next = await chooseServer(order());
-      if (peer.destroyed || !peer.disconnected) return;
-      if (next !== serverOf.get(peer)) pointAt(peer, next);
-      peer.reconnect();
-    }, wait);
+    timer = window.setTimeout(() => retry(quick), quick ? 500 : delay);
   });
+
+  async function retry(quick: boolean) {
+    if (peer.destroyed || !peer.disconnected) return;
+    const by = refusedBy;
+    refusedBy = undefined;
+    // This device lost its network: the server it was on isn't full, so it
+    // stays first, and the device waits as usual before trying again.
+    if (by && (await wasNetwork(by)) && quick) {
+      timer = window.setTimeout(() => retry(false), delay);
+      delay = Math.min(delay * 2, 60_000);
+      return;
+    }
+    const next = await chooseServer(order());
+    if (peer.destroyed || !peer.disconnected) return;
+    if (next !== serverOf.get(peer)) pointAt(peer, next);
+    peer.reconnect();
+  }
+
+  // Back on the network: try now rather than at the end of the wait.
+  const online = () => {
+    if (peer.destroyed || !peer.disconnected || resting.has(peer)) return;
+    clearTimeout(timer);
+    delay = 3000;
+    void retry(false);
+  };
+  window.addEventListener('online', online);
+
   peer.on('close', () => {
+    window.removeEventListener('online', online);
     clearTimeout(timer);
     clearTimeout(leaveTimers.get(peer));
     clearInterval(refreshRelay);

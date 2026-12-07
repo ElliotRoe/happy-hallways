@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import type { Peer } from 'peerjs';
-import { admittingFirst, chooseServer, forgetServers, noteRefused, refusedForMs, hopWhenCalleeMissing, hostFor, noteServer, pointAt, probe, servers, type Answer, type Server } from './peer';
+import { admittingFirst, chooseServer, forgetServers, noteRefused, refusedForMs, hopWhenCalleeMissing, hostFor, noteServer, pointAt, probe, searchEverywhereNext, servers, wasNetwork, type Answer, type Server } from './peer';
 
 const [main, overflow] = servers;
 const realFetch = globalThis.fetch;
@@ -146,6 +146,20 @@ describe('hopWhenCalleeMissing', () => {
     expect(peer.on_).toEqual([overflow, main]);
   });
 
+  test('after the link drops, the next miss searches every server again straight away', async () => {
+    const { peer, errors } = caller({ 'peer.happyhallways.com': 'open', 'peer2.happyhallways.com': 'open' });
+    peer.emit('error', unavailable);
+    await settle();
+    peer.emit('error', unavailable);
+    await settle();
+    expect(peer.on_).toEqual([overflow, main]);
+    searchEverywhereNext(peer);
+    peer.emit('error', unavailable);
+    await settle();
+    expect(peer.on_).toEqual([overflow, main, overflow]);
+    expect(errors.length).toBe(1);
+  });
+
   test("a full overflow server isn't hopped to", async () => {
     const { peer, errors } = caller({ 'peer.happyhallways.com': 'open', 'peer2.happyhallways.com': 'full' });
     peer.emit('error', unavailable);
@@ -201,6 +215,22 @@ describe('a server that refuses the connection', () => {
     expect(await chooseServer(servers)).toBe(overflow);
     noteRefused(main, Date.now() - refusedForMs - 1);
     expect(await chooseServer(servers)).toBe(main);
+  });
+
+  test("isn't held against the server when this device lost its network", async () => {
+    serversAnswer({ 'peer.happyhallways.com': 'a1b2c3d4-e5f6', 'peer2.happyhallways.com': 'f6e5d4c3-b2a1' });
+    noteRefused(main);
+    serversAnswer({});
+    expect(await wasNetwork(main)).toBe(true);
+    serversAnswer({ 'peer.happyhallways.com': 'a1b2c3d4-e5f6', 'peer2.happyhallways.com': 'f6e5d4c3-b2a1' });
+    expect(await chooseServer(servers)).toBe(main);
+  });
+
+  test('still counts when the server answers, so it was full', async () => {
+    serversAnswer({ 'peer.happyhallways.com': 'a1b2c3d4-e5f6', 'peer2.happyhallways.com': 'f6e5d4c3-b2a1' });
+    noteRefused(main);
+    expect(await wasNetwork(main)).toBe(false);
+    expect(await chooseServer(servers)).toBe(overflow);
   });
 
   test('when every server refused lately, the one that refused longest ago goes first', () => {
