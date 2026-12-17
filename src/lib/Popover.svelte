@@ -4,7 +4,8 @@
   /**
    * A small panel that opens under its button, like a filter's choices. It's
    * fixed to the window so a scrolling table never clips it, opens upward when
-   * there's no room below, and closes on Escape or a click outside.
+   * there's no room below, scrolls inside itself when its choices are taller
+   * than the window, and closes on Escape or a click outside.
    */
   let {
     open = $bindable(false),
@@ -20,7 +21,10 @@
 
   let anchor: HTMLDivElement | undefined = $state();
   let panel: HTMLDivElement | undefined = $state();
-  let position = $state({ top: 0, bottom: 0, left: 0, above: false });
+  let position = $state({ top: 0, bottom: 0, left: 0, above: false, maxHeight: 0 });
+
+  /** Space kept between the panel and the window's edge. */
+  const EDGE = 12;
 
   const close = () => (open = false);
   const toggle = () => (open = !open);
@@ -28,11 +32,15 @@
   function place() {
     if (!anchor) return;
     const box = anchor.getBoundingClientRect();
+    const above = box.bottom + 320 > window.innerHeight && box.top > 320;
+    const top = box.bottom + 4;
+    const bottom = window.innerHeight - box.top + 4;
     position = {
-      top: box.bottom + 4,
-      bottom: window.innerHeight - box.top + 4,
+      top,
+      bottom,
       left: Math.min(box.left, window.innerWidth - minWidth - 16),
-      above: box.bottom + 320 > window.innerHeight && box.top > 320,
+      above,
+      maxHeight: above ? window.innerHeight - bottom - EDGE : window.innerHeight - top - EDGE,
     };
   }
 
@@ -67,6 +75,7 @@
     style:bottom={position.above ? `${position.bottom}px` : 'auto'}
     style:left="{position.left}px"
     style:min-width="{minWidth}px"
+    style:max-height="{position.maxHeight}px"
   >
     {@render children({ close })}
   </div>
@@ -81,6 +90,8 @@
     position: fixed;
     z-index: 60;
     max-width: 360px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 6px;
     border: 1px solid var(--border);
     border-radius: 8px;

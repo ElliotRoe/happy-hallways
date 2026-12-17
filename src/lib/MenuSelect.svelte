@@ -25,6 +25,11 @@
 
   let open = $state(false);
   const current = $derived(options.find((option) => option.value === value)?.label ?? 'Choose…');
+
+  /** A long menu opens scrolled to what's chosen, not to the top. */
+  function showChosen(menu: HTMLElement) {
+    requestAnimationFrame(() => menu.querySelector('[aria-checked="true"]')?.scrollIntoView({ block: 'nearest' }));
+  }
 </script>
 
 <Popover bind:open minWidth={240}>
@@ -36,7 +41,7 @@
     </button>
   {/snippet}
   {#snippet children({ close })}
-    <div class="menu" role="menu" aria-label={label}>
+    <div class="menu" role="menu" aria-label={label} use:showChosen>
       {#each options as option (option.value)}
         <button
           class="choice"
